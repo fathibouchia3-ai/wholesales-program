@@ -149,6 +149,13 @@ st.markdown(
             border-radius: 12px;
             padding: 0.65rem 0.85rem;
         }
+        .stImage img {
+            max-height: 175px;
+            object-fit: cover;
+            border-radius: 10px;
+        }
+        .fr-b-offer { background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; }
+        .fr-b-prob { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -167,6 +174,7 @@ FAVORITES_FILE = BASE_DIR / "favorites.json"
 DELETED_FILE = BASE_DIR / "deleted_ids.json"
 PRICE_HISTORY_FILE = BASE_DIR / "price_history.json"
 NAMES_FILE = BASE_DIR / "product_names.json"
+AI_CLASS_FILE = BASE_DIR / "ai_classifications.json"
 GEMINI_KEY_FILE = BASE_DIR / "gemini_key.txt"
 DEFAULT_SESSION = "wholesale_reader_session"
 
@@ -267,7 +275,11 @@ def load_scraper_defaults() -> dict:
         "api_id": int(_get_secret("TG_API_ID", "0") or 0),
         "api_hash": _get_secret("TG_API_HASH", ""),
         "string_session": _get_secret("TG_STRING_SESSION", ""),
-        "channels": ["safirgroseleulma", "ayoubkhabab"],
+        "channels": [
+            c.strip().lstrip("@")
+            for c in _get_secret("TG_CHANNELS", "safirgroseleulma,ayoubkhabab").replace("\n", ",").split(",")
+            if c.strip()
+        ] or ["safirgroseleulma", "ayoubkhabab"],
         "limit": 60,
         "csv_path": str(DEFAULT_CSV),
         "images_dir": str(DEFAULT_IMAGES_DIR),
@@ -304,7 +316,153 @@ def item_key(item: dict) -> str:
 
 
 def get_product_title(item: dict, names_map: dict) -> str:
-    return (names_map.get(item_key(item)) or "").strip()
+    saved = (names_map.get(item_key(item)) or "").strip()
+    if saved:
+        return saved
+    # بديل فوري نظيف من أول سطر مفيد في نص المنشور حتى لا يظهر اسم المنتج فارغاً أبداً
+    txt = str(item.get("text") or "").strip()
+    if not txt:
+        return "منتج (بدون نص)"
+    for line in txt.splitlines():
+        clean = re.sub(r"https?://\S+|t\.me/\S+|@\w+", "", line)
+        clean = re.sub(r"\b0[567]\d{8}\b|\+213\d+", "", clean)
+        clean = re.sub(r"[^\w\s\u0600-\u06FF\-/×x.]", " ", clean)
+        clean = re.sub(r"\s+", " ", clean).strip(" .:-_|")
+        if len(clean) >= 3:
+            return clean[:58]
+    return "منتج (بدون نص)"
+
+
+_NOISE_HINTS = (
+    "نتفليكس", "netflix", "iptv", "اشتراك", "حسابات", "كورس", "دورة تدريبية",
+    "تشكيل", "فرصة عمل", "توظيف", "نبحث عن", "ساعات العمل", "أوقات العمل",
+    "انضم لقناتنا", "رابط القناة", "شحن شدات", "ببجي", "pubg", "فري فاير",
+    "كراء", "سيارة للبيع", "شقة للبيع", "مبروك", "رمضان كريم", "عيد مبارك",
+    "جمعة مباركة", "إعلان هام", "اعلان هام", "تنبيه هام", "السلام عليكم متابعينا",
+)
+
+def is_obvious_noise(item: dict) -> bool:
+    """فلتر فوري مجاني (0 AI) لطرد المنشورات الفارغة أو الواضح أنها ليست تجارة إلكترونية."""
+    txt = str(item.get("text") or "").strip()
+    has_img = bool(str(item.get("image_file") or "").strip())
+    if not txt and not has_img:
+        return True
+    low = txt.lower()
+    if any(k in low for k in _NOISE_HINTS) and int(item.get("price_dzd") or 0) == 0:
+        return True
+    # منشور فيه رابط تليغرام أو رقم هاتف فقط بلا وصف منتج حقيقي
+    stripped = re.sub(r"https?://\S+|t\.me/\S+|@\w+|\+?\d[\d\s\-]{7,}", "", txt)
+    stripped = re.sub(r"[^\w\u0600-\u06FF]", "", stripped)
+    if not has_img and len(stripped) < 6:
+        return True
+    return False
+
+
+def classify_posts_batch_gemini(
+    items: list[dict],
+    api_key: str,
+    model: str = "gemini-2.5-flash",
+) -> dict[str, dict]:
+    """يصنّف 15–20 منشور مع بعض في طلب Gemini واحد لتوفير الوقت والحصة المجانية.
+    يرجع قاموس: key -> {kind: PRODUCT|OFFER|OTHER|NOISE, name: str, problem_solver: bool}
+    """
+    if not api_key or not items:
+        return {}
+    lines = []
+    valid_keys = []
+    for it in items:
+        k = item_key(it)
+        valid_keys.append(k)
+        price_str = f"{it['price_dzd']} دج" if it.get("price_dzd", 0) > 0 else "غير مذكور"
+        txt = (it.get("text") or "").replace("\n", " ")[:220]
+        img_flag = "نعم" if it.get("image_file") else "لا"
+        lines.append(f'[{k}] السعر: {price_str} | صورة: {img_flag} | النص: {txt}')
+
+    joined_lines = "\n".join(lines)
+    prompt = f"""أنت محلل تجارة إلكترونية في الجزائر لمتجر بيت ومطبخ (f&r store).
+صنّف كل منشور من منشورات قنوات الجملة التالية إلى واحد من 4 أنواع:
+- "PRODUCT": منتج مادي حقيقي في نيش البيت أو المطبخ أو التنظيم أو الأدوات المنزلية.
+- "OFFER": عرض ترويجي / تخفيض / تصفية / باك على منتج بيت ومطبخ.
+- "OTHER": منتج مادي حقيقي لكن خارج نيش البيت والمطبخ (ملابس، كوسميتيك، هواتف، ألعاب...).
+- "NOISE": ليس منتجاً للتجارة الإلكترونية (إعلان قناة، تنبيه، خبر، خدمة، كراء، اشتراك، أوقات عمل...).
+ولكل منتج أو عرض أعطِ اسماً عربياً قصيراً واضحاً (2 إلى 5 كلمات) في حقل name، وحدد problem_solver (true/false) إذا كان يحل مشكلاً يومياً ومناسباً لفيديو إعلاني قصير.
+أجب بصيغة JSON فقط بهذا الشكل:
+{{"items": [{{"key": "...", "kind": "PRODUCT", "name": "...", "problem_solver": true}}]}}
+
+المنشورات:
+{joined_lines}"""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        parsed = json.loads(raw)
+        out: dict[str, dict] = {}
+        allowed = {"PRODUCT", "OFFER", "OTHER", "NOISE"}
+        for entry in parsed.get("items", []):
+            k = str(entry.get("key") or "").strip()
+            if k not in valid_keys:
+                continue
+            kind = str(entry.get("kind") or "PRODUCT").upper().strip()
+            if kind not in allowed:
+                kind = "PRODUCT"
+            out[k] = {
+                "kind": kind,
+                "name": str(entry.get("name") or "").strip()[:70],
+                "problem_solver": bool(entry.get("problem_solver", False)),
+            }
+        return out
+    except Exception:
+        return {}
+
+
+def run_batch_ai_classification(
+    items: list[dict],
+    api_key: str,
+    names_map: dict,
+    class_map: dict,
+    batch_size: int = 20,
+    max_items: int = 120,
+    progress_bar=None,
+    status_box=None,
+) -> tuple[int, int]:
+    """يفحص المنشورات غير المصنّفة بالدفعات ويحفظ التصنيف والاسم تلقائياً."""
+    targets = [it for it in items if item_key(it) not in class_map and not is_obvious_noise(it)][:max_items]
+    if not targets:
+        return 0, 0
+    total_batches = max(1, math.ceil(len(targets) / batch_size))
+    classified = 0
+    named = 0
+    for b_idx in range(total_batches):
+        chunk = targets[b_idx * batch_size : (b_idx + 1) * batch_size]
+        if status_box is not None:
+            status_box.info(f"🧠 دفعة {b_idx + 1}/{total_batches} ({len(chunk)} منشور)...")
+        res = classify_posts_batch_gemini(chunk, api_key)
+        for k, info in res.items():
+            class_map[k] = info
+            classified += 1
+            nm = info.get("name", "").strip()
+            if nm and not (names_map.get(k) or "").strip():
+                names_map[k] = nm
+                named += 1
+        if progress_bar is not None:
+            progress_bar.progress(int((b_idx + 1) / total_batches * 100))
+    _save_json_dict(AI_CLASS_FILE, class_map)
+    _save_json_dict(NAMES_FILE, names_map)
+    return classified, named
 
 def load_gemini_key() -> str:
     env_k = _get_secret("GEMINI_API_KEY", "")
@@ -870,6 +1028,41 @@ async def _scrape_async(
     return results, warnings, stats
 
 
+async def _fetch_my_tg_channels_async(
+    api_id: int,
+    api_hash: str,
+    session_name: str,
+    string_session: str,
+) -> list[dict]:
+    session_path = str(BASE_DIR / session_name)
+    target_session = StringSession(string_session.strip()) if string_session.strip() else session_path
+    client = TelegramClient(target_session, api_id, api_hash)
+    await client.connect()
+    found: list[dict] = []
+    try:
+        if not await client.is_user_authorized():
+            raise RuntimeError("جلسة تلغرام غير مفعّلة. تأكد من TG_STRING_SESSION في Secrets.")
+        async for dialog in client.iter_dialogs():
+            if dialog.is_channel:
+                username = (getattr(dialog.entity, "username", None) or "").strip()
+                if username:
+                    found.append({"username": username, "title": (dialog.name or username).strip()})
+    finally:
+        await client.disconnect()
+    seen = set()
+    unique = []
+    for item in found:
+        low = item["username"].lower()
+        if low not in seen:
+            seen.add(low)
+            unique.append(item)
+    return sorted(unique, key=lambda x: x["title"].lower())
+
+
+def fetch_my_tg_channels(**kwargs) -> list[dict]:
+    return asyncio.run(_fetch_my_tg_channels_async(**kwargs))
+
+
 def run_scrape(**kwargs):
     return asyncio.run(_scrape_async(**kwargs))
 
@@ -1351,6 +1544,51 @@ with st.sidebar:
             save_gemini_key(gemini_key_val.strip())
 
     st.markdown("### 📢 قنوات تلغرام")
+    if st.button("📥 اجلب قنواتي من تلغرام", use_container_width=True):
+        if not HAS_TELETHON:
+            st.error("مكتبة telethon غير مثبتة.")
+        elif not api_id_val or not api_hash_val:
+            st.error("أدخل API ID و API HASH أولاً.")
+        else:
+            with st.spinner("جاري قراءة قنواتك من حساب تلغرام..."):
+                try:
+                    fetched = fetch_my_tg_channels(
+                        api_id=int(api_id_val),
+                        api_hash=api_hash_val.strip(),
+                        session_name=session_val.strip() or DEFAULT_SESSION,
+                        string_session=defaults.get("string_session", ""),
+                    )
+                    st.session_state["tg_dialog_channels"] = fetched
+                    if not fetched:
+                        st.warning("ما تلقيت حتى قناة عامة (@username) في حسابك.")
+                    else:
+                        st.success(f"تم جلب {len(fetched)} قناة من حسابك!")
+                except Exception as e:
+                    st.error(f"تعذر جلب القنوات: {e}")
+
+    tg_found = st.session_state.get("tg_dialog_channels") or []
+    if tg_found:
+        labels = [f"{c['title']} (@{c['username']})" for c in tg_found]
+        map_user = {f"{c['title']} (@{c['username']})": c["username"] for c in tg_found}
+        picked_labels = st.multiselect("اختر القنوات لإضافتها:", labels, default=[])
+        if st.button("✅ أضف القنوات المختارة", use_container_width=True):
+            added_n = 0
+            existing_low = {c.lower() for c in st.session_state.channels}
+            for lbl in picked_labels:
+                u = map_user[lbl]
+                if u.lower() not in existing_low:
+                    st.session_state.channels.append(u)
+                    existing_low.add(u.lower())
+                    added_n += 1
+            if added_n:
+                _save_json_list(CHANNELS_FILE, st.session_state.channels)
+                st.success(f"تمت إضافة {added_n} قناة!")
+                st.rerun()
+
+    if st.session_state.channels:
+        with st.expander("💾 حفظ القنوات دائماً في Secrets", expanded=False):
+            st.caption("انسخ هاد السطر وحطّو في Streamlit Secrets باش ما تعاودش تضيفهم أبداً:")
+            st.code(f'TG_CHANNELS = "{",".join(st.session_state.channels)}"', language="toml")
     new_ch = st.text_input("أضف قناة", placeholder="@username")
     c_add1, c_add2 = st.columns(2)
     if c_add1.button("➕ إضافة", use_container_width=True):
@@ -1484,12 +1722,44 @@ with st.sidebar:
             st.toast("تم تفريغ قائمة التجاهل — يمكنك إعادة سحب المنتجات القديمة الآن.")
             st.rerun()
 
+    with st.expander("🧹 مسح كل النتائج والبدء من جديد", expanded=False):
+        st.caption("يمسح المنشورات، الصور، تصنيفات وتقييمات الـ AI، ويحافظ على **قنواتك الـ 26** ومفاتيح API وكلمة السر.")
+        confirm_wipe = st.checkbox("نعم، أريد مسح كل النتائج الحالية", value=False, key="confirm_wipe_all")
+        if st.button("🗑️ مسح الكل الآن", disabled=not confirm_wipe, use_container_width=True):
+            import shutil
+            for fpath in [
+                Path(csv_path_val),
+                NAMES_FILE,
+                AI_CLASS_FILE,
+                AI_REVIEWS_FILE,
+                PRICE_HISTORY_FILE,
+                DELETED_FILE,
+            ]:
+                try:
+                    if fpath.exists():
+                        fpath.unlink()
+                except Exception:
+                    pass
+            try:
+                img_dir_p = Path(images_dir_val)
+                if img_dir_p.exists():
+                    shutil.rmtree(img_dir_p, ignore_errors=True)
+                    img_dir_p.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            for sk in ("last_excel_bytes", "gallery_page"):
+                st.session_state.pop(sk, None)
+            st.cache_data.clear()
+            st.success("تم مسح كل النتائج بنجاح — يمكنك البدء بسحب جديد!")
+            st.rerun()
+
 # ---------------------------------------------------------
 # 10. تحميل البيانات + تحليل أرخص مورّد + الهيدر
 # ---------------------------------------------------------
 rows = load_products_csv(csv_path_val)
 price_history = _load_json_dict(PRICE_HISTORY_FILE)
 names_map = _load_json_dict(NAMES_FILE)
+ai_class_map = _load_json_dict(AI_CLASS_FILE)
 
 total_posts = len(rows)
 unique_channels = sorted({r["channel"] for r in rows if r["channel"]})
@@ -1501,7 +1771,7 @@ drop_count = sum(1 for r in rows if price_history.get(item_key(r), {}).get("drop
 st.markdown(
     """
     <div class="fr-header">
-        <h1>f&r store — لوحة البحث الشاملة v3 📦</h1>
+        <h1>f&r store — لوحة تصفية منتجات الجملة v4.3 📦</h1>
         <p>سحب تلغرام • كاشف أرخص مورّد بالصور • تنبيه هبوط الأسعار • وسم شتاء/رمضان • فحص المنافسين • حذف بضغطة • Grids ZIP • COD</p>
     </div>
     """,
@@ -1530,10 +1800,33 @@ with st.container(border=True):
     t1, t2, t3, t4, t5, t6 = st.columns(6)
     only_images = t1.checkbox("بصورة فقط", value=False)
     only_prices = t2.checkbox("بسعر فقط", value=False)
-    only_kitchen = t3.checkbox("مطبخ/منزل", value=False)
-    hide_noise = t4.checkbox("إخفاء الرقمي", value=True)
+    only_problem = t3.checkbox("🎯 يحل مشكل فقط", value=False)
+    hide_noise = t4.checkbox("إخفاء الضجيج تلقائياً", value=True)
     only_drops = t5.checkbox("تخفيضات 🔥", value=False)
-    enable_arb = t6.checkbox("كشف أرخص مورّد", value=True)
+    enable_arb = t6.checkbox("ترند العلمة (مكرر)", value=True)
+
+    ai_bar1, ai_bar2, ai_bar3 = st.columns([2.0, 1.4, 1.2])
+    kind_view = ai_bar1.selectbox(
+        "عرض التصنيف",
+        ["المنتجات والعروض فقط (الافتراضي)", "منتجات خارج النيش", "الكل (مع الضجيج)"],
+        index=0,
+    )
+    unclassified_cnt = sum(1 for r in rows if item_key(r) not in ai_class_map and not is_obvious_noise(r))
+    batch_lim = ai_bar2.number_input("حد الفحص السريع (دفعة 20)", 20, 400, 120, 20)
+    if ai_bar3.button(f"🧠 صفّي بالـ AI ({unclassified_cnt} جديد)", type="primary", use_container_width=True):
+        gk = load_gemini_key()
+        if not gk:
+            st.error("أضف GEMINI_API_KEY في Secrets أولاً.")
+        else:
+            bp_c = st.progress(0)
+            bs_c = st.empty()
+            c_n, n_n = run_batch_ai_classification(
+                rows, gk, names_map, ai_class_map,
+                batch_size=20, max_items=int(batch_lim),
+                progress_bar=bp_c, status_box=bs_c,
+            )
+            bs_c.success(f"تم تصنيف **{c_n}** منشور وتسمية **{n_n}** منتج!")
+            st.rerun()
 
 arbitrage_map = find_price_arbitrage(rows, images_dir_val) if enable_arb else {}
 
@@ -1549,11 +1842,19 @@ for r in rows:
     ik = item_key(r)
     if sel_channel != "الكل" and r["channel"] != sel_channel:
         continue
-    if hide_noise and is_noise(r):
+    c_info = ai_class_map.get(ik, {})
+    c_kind = c_info.get("kind", "")
+    if hide_noise and (is_noise(r) or is_obvious_noise(r)):
+        continue
+    if kind_view == "المنتجات والعروض فقط (الافتراضي)":
+        if c_kind in ("NOISE", "OTHER"):
+            continue
+    elif kind_view == "منتجات خارج النيش":
+        if c_kind != "OTHER":
+            continue
+    if only_problem and not c_info.get("problem_solver", False):
         continue
     r_title = get_product_title(r, names_map)
-    if only_kitchen and not is_kitchen_home(r, r_title):
-        continue
     if season_filter != "الكل" and season_filter not in get_season_tags(r, r_title):
         continue
     if only_drops and price_history.get(ik, {}).get("drop", 0) <= 0:
@@ -1706,77 +2007,57 @@ with tab_gallery:
         start = (page - 1) * per_page
         page_items = filtered[start : start + per_page]
 
-        cols = st.columns(3)
+        cols = st.columns(4)
         for idx, item in enumerate(page_items):
             ik = item_key(item)
             is_fav = ik in st.session_state.favorites
             ai_title = get_product_title(item, names_map)
-            stags = get_season_tags(item, ai_title)
+            c_info = ai_class_map.get(ik, {})
             drop_val = price_history.get(ik, {}).get("drop", 0)
             arb = arbitrage_map.get(ik)
 
-            with cols[idx % 3]:
+            with cols[idx % 4]:
                 with st.container(border=True):
                     img_path = resolve_image_path(item, images_dir_val)
                     if img_path is not None:
                         st.image(str(img_path), use_container_width=True)
                     else:
-                        st.caption("بدون صورة محفوظة")
+                        st.caption("بدون صورة")
 
-                    # الشارات (أرخص مورّد، تخفيض، موسم، مفضلة)
                     badges_html = ""
+                    if c_info.get("kind") == "OFFER":
+                        badges_html += '<span class="fr-badge fr-b-offer">عرض 🔥</span>'
+                    if c_info.get("problem_solver"):
+                        badges_html += '<span class="fr-badge fr-b-prob">يحل مشكل 🎯</span>'
                     if is_fav:
-                        badges_html += '<span class="fr-badge fr-b-fav">مفضّل ⭐</span>'
+                        badges_html += '<span class="fr-badge fr-b-fav">⭐</span>'
                     if drop_val > 0:
-                        badges_html += f'<span class="fr-badge fr-b-drop">تخفيض -{drop_val:,} دج 🔥</span>'
-                    if "شتاء" in stags:
-                        badges_html += '<span class="fr-badge fr-b-winter">شتاء</span>'
-                    if "رمضان" in stags:
-                        badges_html += '<span class="fr-badge fr-b-ramadan">رمضان 2027</span>'
-                    if arb:
-                        if arb["is_cheapest"]:
-                            badges_html += f'<span class="fr-badge fr-b-best">الأرخص بين {arb["channels_count"]} قنوات</span>'
-                        else:
-                            badges_html += (
-                                f'<span class="fr-badge fr-b-cheaper">'
-                                f'أرخص عند @{arb["best_channel"]} ({arb["best_price"]:,} دج)</span>'
-                            )
+                        badges_html += f'<span class="fr-badge fr-b-drop">-{drop_val:,}</span>'
+                    if arb and arb["is_cheapest"]:
+                        badges_html += f'<span class="fr-badge fr-b-best">أرخص ({arb["channels_count"]} ق)</span>'
                     if badges_html:
                         st.markdown(badges_html, unsafe_allow_html=True)
 
-                    st.markdown(
-                        f'<div class="fr-meta">@{item["channel"]} • {item["date"]} • 👁 {item["views"]}</div>',
-                        unsafe_allow_html=True,
-                    )
-
+                    st.markdown(f"**{ai_title}**")
                     if item["price_dzd"] > 0:
-                        raw_html = (
-                            f'<span class="fr-price-raw">{item["detected_prices"]}</span>'
-                            if item["detected_prices"]
-                            else ""
-                        )
-                        st.markdown(
-                            f'<span class="fr-price">{item["price_dzd"]:,} دج</span> {raw_html}',
-                            unsafe_allow_html=True,
-                        )
+                        st.markdown(f'<span class="fr-price">{item["price_dzd"]:,} دج</span>', unsafe_allow_html=True)
                     elif item["detected_prices"]:
                         st.markdown(f'<span class="fr-price">{item["detected_prices"]}</span>', unsafe_allow_html=True)
+                    else:
+                        st.caption("السعر غير مذكور")
 
-                    if ai_title:
-                        st.markdown(f"**{ai_title}**")
-                    short_text = item["text"][:110] + ("..." if len(item["text"]) > 110 else "")
-                    if short_text:
-                        st.caption(short_text)
-                    with st.expander("✏️ تسمية / تعديل الاسم"):
-                        new_t = st.text_input("اسم المنتج", value=ai_title, key=f"t_in_{ik}_{idx}", label_visibility="collapsed", placeholder="اكتب اسم المنتج...")
+                    with st.expander("📄 الوصف"):
+                        st.caption(f"@{item['channel']} • {item['date']} • 👁 {item['views']}")
+                        if item["text"]:
+                            st.write(item["text"])
+                        else:
+                            st.caption("بدون وصف نصي.")
+                        new_t = st.text_input("تعديل الاسم", value=ai_title, key=f"t_in_{ik}_{idx}", placeholder="اكتب اسم المنتج...")
                         if st.button("حفظ الاسم", key=f"t_sv_{ik}_{idx}", use_container_width=True):
                             names_map[ik] = new_t.strip()
                             _save_json_dict(NAMES_FILE, names_map)
                             st.toast("تم حفظ الاسم!")
                             st.rerun()
-                    if len(item["text"]) > 130:
-                        with st.expander("النص الكامل"):
-                            st.write(item["text"])
 
                     # روابط فحص المنافسين السريعة
                     spy_q = clean_search_keyword(ai_title if ai_title else item["text"])
@@ -1816,6 +2097,20 @@ with tab_gallery:
                         st.rerun()
 
 # ---------- التبويب 2: المفضلة ----------
+        # ترقيم الصفحات في الأسفل لسهولة التنقّل بدون الرجوع للأعلى
+        st.divider()
+        bp1, bp2, bp3 = st.columns([1.2, 1.6, 1.2])
+        if bp1.button("◀ السابق", disabled=(page <= 1), key="gal_prev_bot", use_container_width=True):
+            st.session_state.gallery_page = page - 1
+            st.rerun()
+        bp2.markdown(
+            f"<div style='text-align:center;padding-top:6px;font-weight:600;'>صفحة {page} من {total_pages} ({len(filtered)} منتج)</div>",
+            unsafe_allow_html=True,
+        )
+        if bp3.button("التالي ▶", disabled=(page >= total_pages), key="gal_next_bot", use_container_width=True):
+            st.session_state.gallery_page = page + 1
+            st.rerun()
+
 with tab_favs:
     fav_items = [r for r in rows if item_key(r) in st.session_state.favorites]
     if not fav_items:
@@ -1993,22 +2288,43 @@ with tab_table:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
             )
+        with st.expander("📋 برومبت جاهز لإرسال الجدول للـ AI وتحليل السوق الجزائرية", expanded=False):
+            st.code(
+                "هذا جدول منتجات جملة مصفّاة من قنوات تلغرام (الجزائر / العلمة). "
+                "حلّل السوق الجزائرية وحدّد أفضل 5 منتجات تصلح للتجارة الإلكترونية والدفع عند الاستلام (COD) "
+                "في مجال البيت والمطبخ: قيّم كل منتج من 10، اقترح سعر البيع المناسب، احسب صافي الربح مع "
+                "متوسط توصيل 750 دج و Retour = 0 دج، واذكر المخاطر وأقوى فكرة إعلان بالدارجة لكل منتج.",
+                language="text",
+            )
         if pd is not None:
-            df = pd.DataFrame([{**r, "product_name": get_product_title(r, names_map)} for r in filtered])
-            df = df[["product_name", "channel", "date", "views", "price_dzd", "detected_prices", "image_file", "text", "post_url"]]
+            _kind_ar = {"PRODUCT": "منتج", "OFFER": "عرض 🔥", "OTHER": "خارج النيش", "NOISE": "ضجيج"}
+            df = pd.DataFrame([
+                {
+                    "product_name": get_product_title(r, names_map),
+                    "price_dzd": r["price_dzd"],
+                    "kind_ar": _kind_ar.get(ai_class_map.get(item_key(r), {}).get("kind", ""), "غير مصنّف"),
+                    "problem_solver": "🎯 نعم" if ai_class_map.get(item_key(r), {}).get("problem_solver") else "—",
+                    "channel": r["channel"],
+                    "views": r["views"],
+                    "date": r["date"],
+                    "image_file": r["image_file"],
+                    "post_url": r["post_url"],
+                }
+                for r in filtered
+            ])
             st.dataframe(
                 df,
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "product_name": "اسم المنتج (مسمّى)",
+                    "product_name": "اسم المنتج",
+                    "price_dzd": st.column_config.NumberColumn("السعر (دج)", format="%d دج"),
+                    "kind_ar": "النوع",
+                    "problem_solver": "يحل مشكل",
                     "channel": "القناة",
-                    "date": "التاريخ",
                     "views": st.column_config.NumberColumn("المشاهدات"),
-                    "price_dzd": st.column_config.NumberColumn("السعر المطبّع (دج)", format="%d دج"),
-                    "detected_prices": "السعر الأصلي",
-                    "image_file": "ملف الصورة",
-                    "text": "النص",
+                    "date": "التاريخ",
+                    "image_file": "الصورة",
                     "post_url": st.column_config.LinkColumn("الرابط"),
                 },
             )
