@@ -1,0 +1,10 @@
+*.session
+*.session-journal
+.env
+.streamlit/secrets.toml
+product_images/
+images/
+telegram_qr.png
+__pycache__/
+*.pyc
+.DS_Store
